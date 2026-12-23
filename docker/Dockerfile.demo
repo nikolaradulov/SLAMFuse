@@ -1,0 +1,135 @@
+# SLAMFuse (IROS 2024) - headless demo image, layered on the upstream image.
+#
+# 1. Upstream image (unchanged Dockerfile, about 1 h with 3 jobs):
+#      docker build -t slamfuse/main .
+# 2. This image: the algorithm "volumes" of the paper (LOAM, F-LOAM, LeGO-LOAM, ORB-SLAM3) under
+#    /deps/<algorithm>, plus the fuzzing build (branch image_filter) under /slamfuse_fuzz:
+#      docker build -f docker/Dockerfile.demo --build-arg JOBS=3 -t slamfuse/demo .
+# 3. Run (CPU only). Default: KITTI 04 (raw drive 2011_09_30_0016, 1.1 GB, downloaded from the public KITTI
+#    bucket into /data when missing), four algorithms, ATE RMSE against Fig. 2 of the paper:
+#      mkdir -p data && docker run --rm --user "$(id -u)" -v "$PWD/data:/data" slamfuse/demo
+#    KITTI 07 as well (4.4 GB more):   ... slamfuse/demo python3 /demo/run_kitti.py --seqs 04 07
+#    Fuzzing (Fig. 4, TUM fr1_xyz):    ... slamfuse/demo python3 /demo/run_fuzz.py
+#
+# The algorithm Dockerfiles in docker/algorithms/ build their own copies of Eigen 3.2.10, FLANN, PCL, OpenCV 3.4.3
+# and Pangolin with the same commits and flags as the upstream image; here those copies are links to /slamfuse/deps.
+ARG BASE=slamfuse/main
+
+FROM ${BASE} AS build
+ARG JOBS=3
+ENV D=/slamfuse/deps
+RUN apt-get update && apt-get install -y --no-install-recommends curl libssl-dev libblas-dev liblapack-dev \
+        nlohmann-json3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# ---- dependencies that only the algorithms need (versions of docker/algorithms/*/Dockerfile) ----
+RUN git clone -q --depth 1 --branch 0.8.0 https://github.com/jbeder/yaml-cpp.git /repos/yaml-cpp \
+    && cmake -S /repos/yaml-cpp -B /repos/yaml-cpp/build -DCMAKE_INSTALL_PREFIX=/deps/common/yaml-cpp \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DYAML_CPP_BUILD_TESTS=OFF \
+    && make -C /repos/yaml-cpp/build -j"${JOBS}" install
+RUN git clone -q https://github.com/jluttine/suitesparse.git /repos/suitesparse \
+    && cd /repos/suitesparse && git checkout -q v4.3.1 \
+    && mkdir -p /deps/common/suitesparse/include /deps/common/suitesparse/lib \
+    && make \
+    && make install INSTALL_LIB=/deps/common/suitesparse/lib INSTALL_INCLUDE=/deps/common/suitesparse/include
+RUN git clone -q --branch 1.12.0 https://github.com/ceres-solver/ceres-solver.git /repos/ceres \
+    && cmake -S /repos/ceres -B /repos/ceres/build -DCMAKE_INSTALL_PREFIX=/deps/common/ceres \
+        -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_DOCUMENTATION=OFF -DBUILD_SHARED_LIBS=ON \
+        -DCMAKE_CXX_FLAGS="-w -O3 -std=c++11" -DEIGEN_INCLUDE_DIR=$D/eigen3/include/eigen3 \
+        -DSUITESPARSE_INCLUDE_DIR_HINTS=/deps/common/suitesparse/include \
+        -DSUITESPARSE_LIBRARY_DIR_HINTS=/deps/common/suitesparse/lib \
+        -DCXSPARSE_INCLUDE_DIR=/deps/common/suitesparse/include \
+        -DCXSPARSE_LIBRARY=/deps/common/suitesparse/lib/libcxsparse.a \
+    && make -C /repos/ceres/build -j"${JOBS}" install
+RUN curl -fsSL -o /repos/gtsam.tar.gz https://github.com/borglab/gtsam/archive/4.0.0-alpha2.tar.gz \
+    && tar -xzf /repos/gtsam.tar.gz -C /repos \
+    && cmake -S /repos/gtsam-4.0.0-alpha2 -B /repos/gtsam-4.0.0-alpha2/build \
+        -DCMAKE_INSTALL_PREFIX=/deps/common/gtsam -DGTSAM_BUILD_TESTS=OFF -DGTSAM_BUILD_UNSTABLE=OFF \
+        -DGTSAM_BUILD_EXAMPLES_ALWAYS=OFF \
+    && make -C /repos/gtsam-4.0.0-alpha2/build -j"${JOBS}" install
+RUN git clone -q https://github.com/edrosten/TooN.git /repos/TooN \
+    && cd /repos/TooN && git checkout -q 92241416d2a4874fd2334e08a5d417dfea6a1a3f \
+    && ./configure --prefix=/deps/common/toon/ && make install
+
+# ---- algorithm folders: same layout as the volumes, $ORIGIN/../<dep>/lib in the RPATH ----
+RUN for a in loam floam legoloam orbslam3; do \
+        mkdir -p /deps/$a/wrapper /deps/$a/configs; \
+        cp /slamfuse/build/lib/libslambench-c-wrapper.a /deps/$a/wrapper/; touch /deps/$a/wrapper/null.cpp; \
+        for d in eigen3 flann pcl opencv pangolin; do ln -s $D/$d /deps/$a/$d; done; \
+        for d in yaml-cpp ceres gtsam toon; do ln -s /deps/common/$d /deps/$a/$d; done; \
+    done
+
+RUN git clone -q --branch slamfuse https://github.com/yuhaozhang7/floam-slamfuse.git /repos/floam \
+    && cd /repos/floam && git checkout -q fca31b8a7c32bd6e922f0d0c1b64d1c472e69668 \
+    && A=/deps/floam && cmake -S . -B build -DCMAKE_INSTALL_PREFIX=$A/ -DWRAPPER_PATH=$A/wrapper/ \
+        -DEIGEN3_INCLUDE_DIR=$A/eigen3/include/eigen3/ -DFLANN_INCLUDE_DIR=$A/flann/include/ \
+        -DPCL_INCLUDE_DIR=$A/pcl/include/pcl-1.8/ -DCERES_INCLUDE_DIR=$A/ceres/include/ \
+        -DYAML_CPP_INCLUDE_DIR=$A/yaml-cpp/include/ -DSLAMFUSE_INCLUDE_DIR=/slamfuse/framework/shared/include/ \
+        -DFLANN_LIBRARY_DIR=$A/flann/lib/ -DPCL_LIBRARY_DIR=$A/pcl/lib/ -DCERES_LIBRARY_DIR=$A/ceres/lib/ \
+        -DYAML_CPP_LIBRARY_DIR=$A/yaml-cpp/lib/ \
+        -DLIB_PATH='$ORIGIN:$ORIGIN/../flann/lib:$ORIGIN/../pcl/lib:$ORIGIN/../ceres/lib:$ORIGIN/../yaml-cpp/lib' \
+    && make -C build -j"${JOBS}" install && cp configs/*.yaml $A/configs/
+
+RUN git clone -q --branch slamfuse https://github.com/yuhaozhang7/loam-slamfuse.git /repos/loam \
+    && cd /repos/loam && git checkout -q ab6f950bc4c60837a7404fbc35ef88ac06ddb4c3 \
+    && A=/deps/loam && cmake -S . -B build -DCMAKE_INSTALL_PREFIX=$A/ -DWRAPPER_PATH=$A/wrapper/ \
+        -DEIGEN3_INCLUDE_DIR=$A/eigen3/include/eigen3/ -DFLANN_INCLUDE_DIR=$A/flann/include/ \
+        -DPCL_INCLUDE_DIR=$A/pcl/include/pcl-1.8/ -DCERES_INCLUDE_DIR=$A/ceres/include/ \
+        -DYAML_CPP_INCLUDE_DIR=$A/yaml-cpp/include/ -DSLAMFUSE_INCLUDE_DIR=/slamfuse/framework/shared/include/ \
+        -DFLANN_LIBRARY_DIR=$A/flann/lib/ -DPCL_LIBRARY_DIR=$A/pcl/lib/ -DCERES_LIBRARY_DIR=$A/ceres/lib/ \
+        -DYAML_CPP_LIBRARY_DIR=$A/yaml-cpp/lib/ \
+        -DLIB_PATH='$ORIGIN:$ORIGIN/../pcl/lib:$ORIGIN/../ceres/lib:$ORIGIN/../flann/lib:$ORIGIN/../yaml-cpp/lib' \
+    && make -C build -j"${JOBS}" install && cp configs/*.yaml $A/configs/
+
+RUN git clone -q --branch slamfuse https://github.com/yuhaozhang7/legoloam-slamfuse.git /repos/legoloam \
+    && cd /repos/legoloam && git checkout -q da1cdb97a4f029134805856025ea14df6289bf0f \
+    && cd LeGO-LOAM-NoROS \
+    && A=/deps/legoloam && cmake -S . -B build -DCMAKE_INSTALL_PREFIX=$A/ -DWRAPPER_PATH=$A/wrapper/ \
+        -DSLAMFUSE_INCLUDE_DIR=/slamfuse/framework/shared/include/ \
+        -DEIGEN3_INCLUDE_DIR=$A/eigen3/include/eigen3/ -DFLANN_INCLUDE_DIR=$A/flann/include/ \
+        -DPCL_INCLUDE_DIR=$A/pcl/include/pcl-1.8/ -DOpenCV_INCLUDE_DIR=$A/opencv/include/ \
+        -DGTSAM_INCLUDE_DIR=$A/gtsam/include/ -DYAML_CPP_INCLUDE_DIR=$A/yaml-cpp/include/ \
+        -DFLANN_LIBRARY_DIR=$A/flann/lib/ -DPCL_LIBRARY_DIR=$A/pcl/lib/ -DOpenCV_LIBRARY_DIR=$A/opencv/lib/ \
+        -DGTSAM_LIBRARY_DIR=$A/gtsam/lib/ -DYAML_LIBRARY_DIR=$A/yaml-cpp/lib/ \
+        -DLIB_PATH='$ORIGIN:$ORIGIN/../opencv/lib/:$ORIGIN/../flann/lib:$ORIGIN/../pcl/lib/:$ORIGIN/../gtsam/lib/:$ORIGIN/../yaml-cpp/lib/' \
+    && make -C build -j"${JOBS}" install && cp configs/*.yaml $A/configs/
+
+RUN git clone -q --branch slamfuse https://github.com/yuhaozhang7/orbslam3-slamfuse.git /repos/orbslam3 \
+    && cd /repos/orbslam3 && git checkout -q a441a9afd3a62035dcaf74b17177016467385369 \
+    && A=/deps/orbslam3 && cmake -S . -B build -DCMAKE_INSTALL_PREFIX=$A/ -DCMAKE_PREFIX_PATH=$A/opencv \
+        -DWRAPPER_PATH=$A/wrapper/ -DTOON_INCLUDE_DIR=$A/toon/include/ \
+        -DEIGEN3_INCLUDE_DIR=$A/eigen3/include/eigen3/ -DPangolin_INCLUDE_DIR=$A/pangolin/include/ \
+        -DSLAMFUSE_INCLUDE_DIR=/slamfuse/framework/shared/include/ \
+        -DPangolin_LIBRARIES=$A/pangolin/lib/libpangolin.so \
+        -DLIB_PATH='$ORIGIN:$ORIGIN/../pangolin/lib:$ORIGIN/../opencv/lib:$ORIGIN/../DBoW2:$ORIGIN/../g2o' \
+    && make -C build -j"${JOBS}" install \
+    && mkdir -p $A/Vocabulary && tar -xf Vocabulary/ORBvoc.txt.tar.gz -C $A/Vocabulary
+
+# ---- fuzzing: branch image_filter and the ORB-SLAM3 wrapper that counts frames (issues 30 and 33) ----
+# The branch waits 30 s before the first frame of every run; the wait is removed, nothing else is changed.
+RUN git clone -q --branch image_filter https://github.com/nikolaradulov/SLAMFuse.git /slamfuse_fuzz \
+    && cd /slamfuse_fuzz && git checkout -q 7cb191d05f5634a679bce1151e12c442fc244d74 \
+    && sed -i '/sleep_for(std::chrono::milliseconds(30000))/d' framework/shared/src/SLAMBenchConfiguration.cpp \
+    && ln -s $D deps && make -j"${JOBS}" slambench
+RUN git clone -q https://github.com/nikolaradulov/orbslam3-slambench.git /repos/orbslam3_fuzz \
+    && cd /repos/orbslam3_fuzz && git checkout -q b403e86 \
+    && A=/deps/orbslam3_fuzz && mkdir -p $A/wrapper && touch $A/wrapper/null.cpp \
+    && cp /slamfuse_fuzz/build/lib/libslambench-c-wrapper.a $A/wrapper/ \
+    && for d in eigen3 opencv pangolin; do ln -s $D/$d $A/$d; done && ln -s /deps/common/toon $A/toon \
+    && cmake -S . -B build -DCMAKE_INSTALL_PREFIX=$A/ -DCMAKE_PREFIX_PATH=$A/opencv \
+        -DWRAPPER_PATH=$A/wrapper/ -DTOON_INCLUDE_DIR=$A/toon/include/ \
+        -DEIGEN3_INCLUDE_DIR=$A/eigen3/include/eigen3/ -DPangolin_INCLUDE_DIRS=$A/pangolin/include/ \
+        -DSLAMBENCH_INCLUDE_DIRS=/slamfuse_fuzz/framework/shared/include/ \
+        -DPangolin_LIBRARIES=$A/pangolin/lib/libpangolin.so \
+        -DLIB_PATH='$ORIGIN:$ORIGIN/../pangolin/lib:$ORIGIN/../opencv/lib:$ORIGIN/../DBoW2:$ORIGIN/../g2o' \
+    && make -C build -j"${JOBS}" install
+
+RUN apt-get update && apt-get install -y --no-install-recommends python3-numpy && rm -rf /var/lib/apt/lists/*
+
+COPY docker/demo/ /demo/
+ENV PYTHONUNBUFFERED=1 DATA_DIR=/data OUT_DIR=/data/results
+RUN useradd -m demo && mkdir -p /data && chown demo:demo /data
+WORKDIR /demo
+ENTRYPOINT []
+USER demo
+CMD ["python3", "/demo/run_kitti.py"]

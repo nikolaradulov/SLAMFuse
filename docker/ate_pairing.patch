@@ -1,0 +1,94 @@
+diff --git a/framework/shared/src/metrics/ATEMetric.cpp b/framework/shared/src/metrics/ATEMetric.cpp
+index e29713c..290702f 100644
+--- a/framework/shared/src/metrics/ATEMetric.cpp
++++ b/framework/shared/src/metrics/ATEMetric.cpp
+@@ -14,6 +14,9 @@
+ 
+ using namespace slambench::metrics;
+ 
++// Poses later than this after the last ground-truth pose are not evaluated (same value in TrajectoryAlignmentMethod.cpp)
++static const slambench::Duration max_gt_delay = std::chrono::milliseconds(20);
++
+ 
+ 
+ ATEMetric::ATEMetric(const slambench::outputs::TrajectoryInterface* tested_trajectory, const slambench::outputs::TrajectoryInterface * ground_truth) : Metric("ATE"), trajectory_(tested_trajectory), ground_truth_(ground_truth)
+@@ -79,37 +82,30 @@ Value *ATEMetric::GetValue(Phase* phase)
+ 		//****************************************************************************************
+ 
+ 
+-		// Step 1 : ensure GT in the futre exists
++		// Step 1 : first GT at or after the estimated pose
+ 		//***************************************
+ 
+-		while((gt_iterator->first < es_iterator->first) && gt_iterator != gt_traj.end() ) {
++		while(gt_iterator != gt_traj.end() && gt_iterator->first < es_iterator->first) {
+ 			gt_iterator++;
+ 		}
+ 
+ 
+-		if(gt_iterator == gt_traj.end()) {
+-			std::cerr << "**** ATE Error: No more groundtruth to compare with." << std::endl;
+-			LastATE = double(std::nan(""));
+-			break;
+-		}
+-
+-
+-		// Step 2 : Closest Future
++		// Step 2 : take the GT before it if that one is nearer in time
+ 		//************************
+ 
+-		auto closest = gt_iterator;
+-		for (; gt_iterator != gt_traj.end(); ++gt_iterator) {
+-			auto GT_TS  = gt_iterator;
+-			if ( GT_TS->first > es_iterator->first ) {
+-				break;
+-			}
+-
+-			auto CL_TS  = gt_iterator;
+-			if (es_iterator->first - CL_TS->first > es_iterator->first - GT_TS->first) {
+-				closest = GT_TS;
++		if(gt_iterator != gt_traj.begin()) {
++			auto previous = gt_iterator - 1;
++			if(gt_iterator == gt_traj.end()) {
++				if(es_iterator->first - previous->first > max_gt_delay) {
++					std::cerr << "**** ATE Error: No more groundtruth to compare with." << std::endl;
++					LastATE = double(std::nan(""));
++					break;
++				}
++				gt_iterator = previous;
++			} else if(es_iterator->first - previous->first < gt_iterator->first - es_iterator->first) {
++				gt_iterator = previous;
+ 			}
+ 		}
+-		gt_iterator = closest;
+ 
+ 
+ 		// compute Absolute Error for this point
+diff --git a/framework/shared/src/outputs/TrajectoryAlignmentMethod.cpp b/framework/shared/src/outputs/TrajectoryAlignmentMethod.cpp
+index 19ccc47..45139b4 100644
+--- a/framework/shared/src/outputs/TrajectoryAlignmentMethod.cpp
++++ b/framework/shared/src/outputs/TrajectoryAlignmentMethod.cpp
+@@ -91,9 +91,12 @@ bool associate(const TrajectoryAlignmentMethod::trajectory_t & gt,
+     auto gt_time = [gt](uint id) { return gt.at(id).first.ToS(); };
+     for (uint tid = 0; tid < t.size(); tid++) {
+ 
++        double time = t.at(tid).first.ToS();
++        // do not align poses recorded after the end of the ground truth (20 ms tolerance, as in ATEMetric.cpp)
++        if (gt.size() > 0 && time > gt_time(gt.size() - 1) + 0.02) break;
++
+         vEstimate.push_back(t.at(tid).second.GetValue());
+ 
+-        double time = t.at(tid).first.ToS();
+         // assume that gt is sorted wrt time
+         while (gid < gt.size() && gt_time(gid) < time) gid++;
+ 
+@@ -299,7 +302,8 @@ Eigen::Matrix4f align_trajectories_new (const TrajectoryAlignmentMethod::traject
+ 
+         //if(associate(gt, t, vGroundTruth, vEstimate))
+         //{
+-        associate(gt, t, vGroundTruth, vEstimate);
++        if (!associate(gt, t, vGroundTruth, vEstimate))
++            return align_trajectories_original(gt, t);
+ 
+         float error;
+         Eigen::Matrix4d Mat = calculateATE(vGroundTruth, vEstimate, error);
